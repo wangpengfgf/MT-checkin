@@ -123,7 +123,7 @@ def load():
         IP_LIST[proxy] = True
 
 SIGN_PAGE = 'https://bbs.binmt.cc/k_misign-sign.html'
-# 签到插件(k_misign)真实返回: 成功为"签到成功"/"获得", 当天已签为"今日已签"/"重复签到"
+# 签到插件(k_misign)真实返回: 签到成功返回"已签到"/"今日已签", 另有可能返回"签到成功"/"获得"
 SIGN_OK_KEYWORDS = ('签到成功', '获得')
 SIGN_DONE_KEYWORDS = ('已签', '重复签到')
 SIGN_AUTH_KEYWORDS = ('请先登录', '未登录', '需要先登录', '请登录')
@@ -140,10 +140,11 @@ def checkIn(user, pwd, ip):
     name = format_username(user)
     req = requests.session()
     req.headers.update(headers)
+    # ip 为空时直连(代理全部失效时的兜底)
     proxies = {
         'http': f'http://{ip}',
         'https': f'http://{ip}'
-    }
+    } if ip else None
     req.proxies = proxies
     logger.info(f"{name} 开始签到")
     try:
@@ -199,20 +200,16 @@ def checkIn(user, pwd, ip):
             logger.info(f"{name} 签到成功: {msg}")
             return True
         if any(k in text for k in SIGN_DONE_KEYWORDS):
-            # 只有本脚本今天确实签到成功过, "已签"才能当作今天已完成;
-            # 否则可能是上次签到未满签到间隔(论坛未过零点)/手动签到,
-            # 直接落库会导致当天后续运行全部跳过, 出现"显示已签但实际没签"
-            if prefs.get(user, "") == prefs.getTime():
-                logger.info(f"{name} 今日已签到: {msg}")
-                return True
-            # 论坛已签但今天不是本脚本签的: 不落库(否则当天后续运行全跳过),
-            # 换代理也没用, 等下一次定时运行再试
-            logger.warning(f"{name} 论坛提示已签到但今日无成功记录, 等待下次运行重试: {msg}")
+            # 论坛对"本次签到成功"和"今天已经签过"都返回"已签到"/"今日已签",
+            # 两种情况都代表今天已完成签到, 必须落库, 否则每天都会被重试且本地无记录
+            prefs.put(user, prefs.getTime())
+            logger.info(f"{name} 签到成功: {msg}")
             return True
         logger.warning(f"{name} 签到失败, 稍后重试: {msg or '无返回内容'}")
     except Exception as e:
         logger.warning(f"{name} 异常: {str(e)}")
-        IP_LIST[ip] = False
+        if ip:
+            IP_LIST[ip] = False
     return False
 
 def loginhash(data):
@@ -261,13 +258,22 @@ def start():
             password = accounts_list.get(username)
             if not password:
                 continue
+            done = False
             for proxy, status in list(IP_LIST.items()):
                 if not status: continue
                 try:
-                    if checkIn(username, password, proxy): break
+                    if checkIn(username, password, proxy):
+                        done = True
+                        break
                 except Exception as e:
                     logger.warning(f"{format_username(username)} 异常: {str(e)}")
                     IP_LIST[proxy] = False
+            if not done and username in accounts_list:
+                logger.info(f"{format_username(username)} 代理均不可用, 尝试直连")
+                try:
+                    checkIn(username, password, None)
+                except Exception as e:
+                    logger.warning(f"{format_username(username)} 直连异常: {str(e)}")
             if i < total - 1:
                 time.sleep(3)
 start()
